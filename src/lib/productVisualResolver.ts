@@ -37,7 +37,7 @@ const specificRules: Rule[] = [
   { pattern: /papel sulfite/, visual: "📄", confidence: 0.96 },
 
   // Drinks.
-  { pattern: /refrigerante|\brefr\b|\bref\b|sukita|guarana|fanta|sprite/, visual: "__soda__", confidence: 0.99 },
+  { pattern: /refrigerante|\brefr\b|\bref\b|coca\s*-?\s*cola|sukita|guarana|fanta|sprite/, visual: "__soda__", confidence: 0.99 },
   { pattern: /energetico|isotonico|gatorade|powerade/, visual: "🥤", confidence: 0.98 },
   { pattern: /agua tonica|soda crystal|agua aquamix soda/, visual: "__sparkling__", confidence: 0.97 },
   { pattern: /bebida lactea|beb lactea/, visual: "🥛", confidence: 0.97 },
@@ -190,7 +190,7 @@ const specificRules: Rule[] = [
   { pattern: /talher|jogo de faca|faqueiro/, visual: "🍴", confidence: 0.99 },
   { pattern: /panela|frigideira|assadeira|omeleteira|marinex/, visual: "🍳", confidence: 0.99 },
   { pattern: /sandalia|havaianas/, visual: "🩴", confidence: 0.99 },
-  { pattern: /cola|super bonder/, visual: "🛠️", confidence: 0.96 },
+  { pattern: /\bcola\b|super bonder/, visual: "🛠️", confidence: 0.96 },
   { pattern: /orquidea|astromelia|maco de|\bflor\b|costela de adao|planta palmeira|planta suculenta/, visual: "🪴", confidence: 0.98 },
   { pattern: /vaso/, visual: "🪴", confidence: 0.96 },
   { pattern: /caixa organizadora|porta mantimento|\bpotes?\b/, visual: "🫙", confidence: 0.95 },
