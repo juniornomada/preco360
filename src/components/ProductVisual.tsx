@@ -239,7 +239,13 @@ function ProductVisualIcon({
     <path d="M24 10c4-5 9-6 13-3-3 5-8 7-13 6Z" fill="#5f9f55" />
   </>);
 
-  return visual ? <span className="text-3xl">{visual}</span> : <Tags className="h-7 w-7 text-primary/70" />;
+  return visual ? (
+    <span aria-hidden="true" className="select-none text-[28px] leading-none">
+      {visual}
+    </span>
+  ) : (
+    <Tags aria-hidden="true" className="h-7 w-7 text-primary/70" />
+  );
 }
 
 export default function ProductVisual({
@@ -268,8 +274,8 @@ export default function ProductVisual({
     /\b(frutas|maca|banana|laranja)\b/.test(text) ? Apple : null;
   return (
     <div className={`flex shrink-0 items-center justify-center overflow-hidden rounded-xl border border-border bg-muted/50 ${compact ? "h-[52px] w-[52px] sm:h-14 sm:w-14" : "h-14 w-14"}`}>
-      {Icon ? <Icon aria-hidden="true" className="h-8 w-8 text-primary" /> :
-        visual?.startsWith("__") ? <ProductVisualIcon visual={visual} /> :
+      {visual ? <ProductVisualIcon visual={visual} /> :
+        Icon ? <Icon aria-hidden="true" className="h-8 w-8 text-primary" /> :
         <ShoppingBasket aria-hidden="true" className="h-8 w-8 text-primary" />}
     </div>
   );
