@@ -1,4 +1,4 @@
-import { type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Tags, Beef, Drumstick, Fish, Milk, CupSoda, Carrot, Apple, ShoppingBasket } from "lucide-react";
 import { productVisual } from "@/lib/productVisualResolver";
 
@@ -248,9 +248,22 @@ function ProductVisualIcon({
   );
 }
 
+function normalizeImageUrl(value?: string | null): string | null {
+  const trimmed = typeof value === "string" ? value.trim() : "";
+  if (!trimmed) return null;
+  if (/supabase\.co\/storage\/v1\/object\/public\/product-images\//i.test(trimmed)) {
+    return null;
+  }
+  if (/^https?:\/\//i.test(trimmed) || trimmed.startsWith("/")) {
+    return trimmed;
+  }
+  return null;
+}
+
 export default function ProductVisual({
   name,
   category,
+  imageUrl,
   compact = false,
 }: {
   name: string;
@@ -258,6 +271,13 @@ export default function ProductVisual({
   imageUrl?: string | null;
   compact?: boolean;
 }) {
+  const cleanImageUrl = normalizeImageUrl(imageUrl);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [cleanImageUrl]);
+
   const safeName = typeof name === "string" ? name : String(name ?? "");
   const safeCategory =
     typeof category === "string" ? category : category == null ? null : String(category);
@@ -272,11 +292,26 @@ export default function ProductVisual({
     /\b(higiene|limpeza|detergente|sabao|shampoo)\b/.test(text) ? ShoppingBasket :
     /\b(hortifruti|verduras|legumes)\b/.test(text) ? Carrot :
     /\b(frutas|maca|banana|laranja)\b/.test(text) ? Apple : null;
+  const showImage = Boolean(cleanImageUrl) && !failed;
+
   return (
-    <div className={`flex shrink-0 items-center justify-center overflow-hidden rounded-xl border border-border bg-muted/50 ${compact ? "h-[52px] w-[52px] sm:h-14 sm:w-14" : "h-14 w-14"}`}>
-      {visual ? <ProductVisualIcon visual={visual} /> :
-        Icon ? <Icon aria-hidden="true" className="h-8 w-8 text-primary" /> :
-        <ShoppingBasket aria-hidden="true" className="h-8 w-8 text-primary" />}
+    <div className={`flex shrink-0 items-center justify-center overflow-hidden rounded-xl border border-border ${showImage ? "bg-white" : "bg-muted/50"} ${compact ? "h-[52px] w-[52px] sm:h-14 sm:w-14" : "h-14 w-14"}`}>
+      {cleanImageUrl && (
+        <img
+          src={cleanImageUrl}
+          alt={safeName}
+          loading="lazy"
+          decoding="async"
+          referrerPolicy="no-referrer"
+          onError={() => setFailed(true)}
+          className={showImage ? "block h-full w-full object-contain p-0.5" : "hidden"}
+        />
+      )}
+      {!showImage && (
+        visual ? <ProductVisualIcon visual={visual} /> :
+          Icon ? <Icon aria-hidden="true" className="h-8 w-8 text-primary" /> :
+          <ShoppingBasket aria-hidden="true" className="h-8 w-8 text-primary" />
+      )}
     </div>
   );
 }
