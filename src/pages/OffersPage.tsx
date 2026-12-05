@@ -3204,7 +3204,7 @@ export default function OffersPage({ betaVoice = false }: OffersPageProps) {
                 <ProductVisual
                   name={quickItem.raw_name}
                   category={bestCurrentOffer.product?.category}
-                  imageUrl={quickItem.image_url}
+                  imageUrl={quickItem.image_url || bestCurrentOffer.product?.image_url}
                   compact
                 />
 
@@ -3540,7 +3540,7 @@ export default function OffersPage({ betaVoice = false }: OffersPageProps) {
                     <ProductVisual
                       name={item.raw_name}
                       category={entry.product?.category}
-                      imageUrl={item.image_url}
+                      imageUrl={item.image_url || entry.product?.image_url}
                       compact
                     />
 
