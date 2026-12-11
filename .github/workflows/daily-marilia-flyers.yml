@@ -1,0 +1,55 @@
+name: Daily Marilia Flyer Collection (07:00 BRT)
+
+on:
+  schedule:
+    # 10:00 UTC = 07:00 America/Sao_Paulo
+    - cron: "0 10 * * *"
+  workflow_dispatch:
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Run staggered collection and recovery
+        env:
+          SUPABASE_FUNCTIONS_URL: https://sqjdfbjbubyvdwqqdhjn.supabase.co/functions/v1/collect-marilia-flyers
+          SUPABASE_ANON_KEY: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InNxamRmYmpidWJ5dmR3cXFkaGpuIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYzNDExMDAsImV4cCI6MjExMTkxNzEwMH0.VYElxxCQGQrZsTVImk7JKw8HdvfsqjWFzqOmetJUFys
+        run: |
+          node - <<'EOF'
+          const url = process.env.SUPABASE_FUNCTIONS_URL;
+          const key = process.env.SUPABASE_ANON_KEY;
+          const headers = {
+            Authorization: `Bearer ${key}`,
+            apikey: key,
+            "Content-Type": "application/json",
+          };
+          const call = async (body) => {
+            const res = await fetch(url, {
+              method: "POST",
+              headers,
+              body: JSON.stringify(body),
+              signal: AbortSignal.timeout(180000),
+            });
+            const text = await res.text();
+            console.log(JSON.stringify(body), "=>", res.status, text.slice(0, 600));
+          };
+
+          for (const retailer of ["Atacadão", "Max Atacadista", "Tauste", "Kawakami", "Confiança", "Swift"]) {
+            try {
+              await call({ retailer });
+            } catch (err) {
+              console.error("Failed retailer", retailer, err.message);
+            }
+          }
+
+          for (let round = 1; round <= 2; round++) {
+            console.log(`Waiting 70s before recovery round ${round}...`);
+            await new Promise((r) => setTimeout(r, 70000));
+            try {
+              await call({ recover_only: true });
+            } catch (err) {
+              console.error("Failed recovery round", round, err.message);
+            }
+          }
+          EOF
