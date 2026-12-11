@@ -207,6 +207,21 @@ Deno.serve(async(req:Request)=>{
     if (!jobId) return json(400,{error:"JOB_ID_REQUIRED"});
 
     const supabase=db();
+    const removeJobStorageFiles=async (jobRow:any)=>{
+      const paths=Array.from(new Set([
+        jobRow?.source_file_path,
+        ...(Array.isArray(jobRow?.source_files)?jobRow.source_files.map((entry:any)=>entry?.path):[]),
+      ].map((value)=>String(value??"").trim()).filter(Boolean)));
+      if (!paths.length) return 0;
+      let removed=0;
+      for (let i=0;i<paths.length;i+=100) {
+        const chunk=paths.slice(i,i+100);
+        const {error:removeError}=await supabase.storage.from("flyers").remove(chunk);
+        if (removeError) console.warn("Storage cleanup warning:", removeError.message);
+        else removed+=chunk.length;
+      }
+      return removed;
+    };
     const {data:job,error:jobError}=await supabase.from("flyer_import_jobs").select("*").eq("id",jobId).single();
     if (jobError||!job) return json(404,{error:"JOB_NOT_FOUND"});
 
@@ -237,6 +252,7 @@ Deno.serve(async(req:Request)=>{
           last_error:"Não foi possível confirmar a data final de validade no encarte.",
           last_seen_at:new Date().toISOString(),
         }).eq("user_id",job.user_id).eq("file_hash",job.file_hash);
+        await removeJobStorageFiles(job);
         return json(422,{error:"VALIDITY_NOT_CONFIRMED",job_id:jobId});
       }
       if (String(validTo) < today) {
@@ -245,6 +261,7 @@ Deno.serve(async(req:Request)=>{
           last_error:null,
           last_seen_at:new Date().toISOString(),
         }).eq("user_id",job.user_id).eq("file_hash",job.file_hash);
+        await removeJobStorageFiles(job);
         return json(409,{error:"FLYER_EXPIRED",job_id:jobId,valid_to:validTo,today});
       }
     }
@@ -359,7 +376,7 @@ Deno.serve(async(req:Request)=>{
         price_basis_quantity:positive(offer?.price_basis_quantity)??1,
         price_basis_unit:String(offer?.price_basis_unit??"un").trim()||"un",
         image_bbox:offer?.image_box && Number(offer?.image_box_confidence)>=0.8?offer.image_box:null,
-        image_bbox_confidence:offer?.image_box && Number(offer?.image_box_confidence)>=0.8?Number(offer.image_box_confidence):null,
+        image_bbox_confidence:offer?.image_box && Number(offer?.image_box_confidence)>=0.8?Number(offer?.image_box_confidence):null,
         product_id:null,
         match_confidence:0,
         match_type:"unmatched",
@@ -377,6 +394,12 @@ Deno.serve(async(req:Request)=>{
     const {error:itemsError}=await supabase.from("flyer_items").insert(rows);
     if (itemsError) throw itemsError;
 
+    const {error:imageMatchError}=await supabase.rpc("apply_external_images_to_flyers",{
+      p_flyer_id:flyerId,
+      p_active_only:false,
+    });
+    if (imageMatchError) console.warn("External image match warning:", imageMatchError.message);
+
     const now=new Date().toISOString();
     await supabase.from("flyer_source_registry").update({
       status:"processed",
@@ -388,17 +411,9 @@ Deno.serve(async(req:Request)=>{
       last_error:null,
     }).eq("user_id",job.user_id).eq("file_hash",job.file_hash);
 
-    const url=Deno.env.get("SUPABASE_URL");
-    const service=Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
-    if (url&&service) {
-      EdgeRuntime.waitUntil(fetch(url+"/functions/v1/resolve-flyer-images",{
-        method:"POST",
-        headers:{authorization:"Bearer "+service,"content-type":"application/json"},
-        body:JSON.stringify({flyer_id:flyerId}),
-      }).catch(()=>null));
-    }
+    const storageCleaned = await removeJobStorageFiles(job);
 
-    return json(200,{ok:true,job_id:jobId,flyer_id:flyerId,offers_saved:rows.length,title,valid_from:validFrom,valid_to:validTo});
+    return json(200,{ok:true,job_id:jobId,flyer_id:flyerId,offers_saved:rows.length,title,valid_from:validFrom,valid_to:validTo,storage_cleaned:storageCleaned});
   } catch(error) {
     console.error("finalize-flyer-job",error);
     return json(500,{error:"FINALIZE_FAILED",message:error instanceof Error?error.message:String(error)});

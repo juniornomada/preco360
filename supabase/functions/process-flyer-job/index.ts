@@ -175,13 +175,42 @@ async function callerIdentity(req: Request) {
   return { isService: false, userId: data.user.id };
 }
 
+const B64_TABLE = (() => {
+  const table = new Uint8Array(64);
+  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  for (let i = 0; i < 64; i++) table[i] = chars.charCodeAt(i);
+  return table;
+})();
+const B64_EQ = "=".charCodeAt(0);
+const B64_DECODER = new TextDecoder();
+
 function bytesToBase64(bytes: Uint8Array) {
-  let binary = "";
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  const len = bytes.length;
+  const out = new Uint8Array(Math.ceil(len / 3) * 4);
+  let i = 0;
+  let j = 0;
+  for (; i + 2 < len; i += 3) {
+    const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+    out[j++] = B64_TABLE[(n >> 18) & 63];
+    out[j++] = B64_TABLE[(n >> 12) & 63];
+    out[j++] = B64_TABLE[(n >> 6) & 63];
+    out[j++] = B64_TABLE[n & 63];
   }
-  return btoa(binary);
+  const rem = len - i;
+  if (rem === 1) {
+    const n = bytes[i];
+    out[j++] = B64_TABLE[n >> 2];
+    out[j++] = B64_TABLE[(n & 3) << 4];
+    out[j++] = B64_EQ;
+    out[j++] = B64_EQ;
+  } else if (rem === 2) {
+    const n = (bytes[i] << 8) | bytes[i + 1];
+    out[j++] = B64_TABLE[n >> 10];
+    out[j++] = B64_TABLE[(n >> 4) & 63];
+    out[j++] = B64_TABLE[(n & 15) << 2];
+    out[j++] = B64_EQ;
+  }
+  return B64_DECODER.decode(out);
 }
 
 function geminiText(payload: any) {
@@ -240,7 +269,8 @@ function alignDateYearToSource(value: unknown, sourceFileName: string) {
   if (
     Number.isFinite(detectedYear) &&
     Number.isFinite(expectedYear) &&
-    Math.abs(detectedYear - expectedYear) === 1
+    Math.abs(detectedYear - expectedYear) >= 1 &&
+    Math.abs(detectedYear - expectedYear) <= 5
   ) {
     return sourceYear + date.slice(4);
   }
@@ -621,12 +651,11 @@ async function runGemini(
   file: File,
   prompt: string,
   preferredModel?: string,
-  options?: { maxAttempts?: number; requestTimeoutMs?: number },
+  options?: { maxAttempts?: number; requestTimeoutMs?: number; preencodedBase64?: string },
 ) {
   const apiKey = Deno.env.get("GEMINI_API_KEY");
   if (!apiKey) throw new Error("GEMINI_API_KEY não está configurada.");
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  const base64 = bytesToBase64(bytes);
+  const base64 = options?.preencodedBase64 ?? bytesToBase64(new Uint8Array(await file.arrayBuffer()));
   const mimeType = file.type || (file.name.toLowerCase().endsWith(".pdf") ? "application/pdf" : "image/jpeg");
   const configured = String(Deno.env.get("GEMINI_MODEL") || "").trim();
   const freeSet = new Set<string>(FREE_GEMINI_MODELS);
@@ -991,7 +1020,7 @@ async function triggerPage(jobId: string, pageNo: number) {
 }
 
 async function auditPhysicalPageDetails(
-  file: File, pageNo: number, total: number, firstPassOffers: any[], preferredModel?: string,
+  file: File, pageNo: number, total: number, firstPassOffers: any[], preferredModel?: string, preencodedBase64?: string,
 ) {
   if (!firstPassOffers.length) return firstPassOffers;
   const prompt = `
@@ -1018,7 +1047,7 @@ REGRAS:
 - Retorne a lista COMPLETA, enriquecida, usando exatamente o schema principal.
 Retorne SOMENTE JSON válido.
 `;
-  const { parsed } = await runGemini(file, prompt, preferredModel, { maxAttempts: 1, requestTimeoutMs: 45000 });
+  const { parsed } = await runGemini(file, prompt, preferredModel, { maxAttempts: 1, requestTimeoutMs: 45000, preencodedBase64 });
   return validOffers(parsed);
 }
 
@@ -1078,8 +1107,9 @@ async function extractPhysicalPage(
       : "") +
     "\nRetorne o mesmo formato JSON do schema principal.";
 
+  const preencodedBase64 = bytesToBase64(new Uint8Array(await file.arrayBuffer()));
   const { parsed, model } = await runGemini(file, prompt, preferredModel ?? job.result?.model, {
-    maxAttempts: 1, requestTimeoutMs: 70000,
+    maxAttempts: 1, requestTimeoutMs: 70000, preencodedBase64,
   });
 
   const firstPassOffers = validOffers(parsed).map((offer: any) => ({
@@ -1088,19 +1118,24 @@ async function extractPhysicalPage(
   }));
 
   let pageOffers = firstPassOffers;
-  try {
-    const audited = await auditPhysicalPageDetails(file, pageNo, total, firstPassOffers, model);
-    pageOffers = mergeAuditedOffers(firstPassOffers, audited).map((offer: any) => ({
-      ...offer, source_page: pageNo,
-      image_box: { x: 0, y: 0, width: 0, height: 0 }, image_box_confidence: 0,
-    }));
-  } catch (auditError) {
-    console.warn("Offer completeness audit failed", pageNo, auditError);
+  const isHeavyPdf = (file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf")) && file.size > 1_500_000;
+  let auditApplied = false;
+  if (!isHeavyPdf) {
+    try {
+      const audited = await auditPhysicalPageDetails(file, pageNo, total, firstPassOffers, model, preencodedBase64);
+      pageOffers = mergeAuditedOffers(firstPassOffers, audited).map((offer: any) => ({
+        ...offer, source_page: pageNo,
+        image_box: { x: 0, y: 0, width: 0, height: 0 }, image_box_confidence: 0,
+      }));
+      auditApplied = true;
+    } catch (auditError) {
+      console.warn("Offer completeness audit failed", pageNo, auditError);
+    }
   }
 
   return {
     pageNo, parsed, model, pageOffers,
-    auditApplied: true,
+    auditApplied,
     durationMs: Date.now() - startedAt, inputBytes: file.size, inputType: file.type,
   };
 }

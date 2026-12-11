@@ -67,6 +67,63 @@ async function writeRegistry(db:any, known:any, values:any){
   if(error) throw error;
   return data.id;
 }
+
+async function resumeOrCleanupFailedJobForHash(db:any, fileHash:string){
+  if(!fileHash) return {resumed:false as const};
+  const recent=new Date(Date.now()-3*24*60*60*1000).toISOString();
+  const {data:failedJobs}=await db.from("flyer_import_jobs")
+    .select("id,source_file_path,source_files,page_count,result,created_at")
+    .eq("user_id",USER_ID).eq("file_hash",fileHash).eq("status","failed")
+    .order("updated_at",{ascending:false}).limit(10);
+  if(!failedJobs?.length) return {resumed:false as const};
+
+  const primary=failedJobs[0];
+  let canResume=false;
+  if(primary?.created_at>=recent && primary?.source_file_path){
+    const {error:signErr}=await db.storage.from("flyers").createSignedUrl(String(primary.source_file_path),60);
+    if(!signErr) canResume=true;
+  }
+
+  const extras=canResume?failedJobs.slice(1):failedJobs;
+  const keepPaths=new Set(
+    canResume
+      ? [
+          primary?.source_file_path,
+          ...(Array.isArray(primary?.source_files)?primary.source_files.map((e:any)=>e?.path):[]),
+        ].map((v:any)=>String(v??"").trim()).filter(Boolean)
+      : [],
+  );
+  const stalePaths=Array.from(new Set(
+    extras.flatMap((job:any)=>[
+      job?.source_file_path,
+      ...(Array.isArray(job?.source_files)?job.source_files.map((e:any)=>e?.path):[]),
+    ]).map((v:any)=>String(v??"").trim()).filter((p:string)=>Boolean(p)&&!keepPaths.has(p))
+  ));
+  if(stalePaths.length){
+    for(let i=0;i<stalePaths.length;i+=100){
+      await db.storage.from("flyers").remove(stalePaths.slice(i,i+100)).catch(()=>{});
+    }
+  }
+  if(extras.length){
+    await db.from("flyer_import_jobs").delete().in("id",extras.map((j:any)=>j.id));
+  }
+
+  if(!canResume) return {resumed:false as const};
+
+  const total=Math.max(1,Math.trunc(Number(primary.page_count)||1));
+  const processed=Array.isArray(primary.result?.processed_pages)?primary.result.processed_pages.length:0;
+  const {error:resetErr}=await db.from("flyer_import_jobs")
+    .update({status:"queued",progress_current:processed,progress_total:total,progress_label:"Retomando leitura de páginas pendentes…",error_message:null,completed_at:null})
+    .eq("id",primary.id).eq("user_id",USER_ID);
+  if(resetErr) return {resumed:false as const};
+
+  const pr=await fetch(`${Deno.env.get("SUPABASE_URL")}/functions/v1/process-flyer-job`,{
+    method:"POST",
+    headers:{authorization:`Bearer ${Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")}`,"content-type":"application/json"},
+    body:JSON.stringify({job_id:primary.id,mode:"resume"}),
+  });
+  return {resumed:true as const,jobId:primary.id,pages:total,workerOk:pr.ok,workerStatus:pr.status};
+}
 async function collectAtacadao(db:any, report:any[], onlyTitle=""){
   const endpoint="https://preco360.vercel.app/api/atacadao-flyers";
   const sourcePage="https://www.atacadao.com.br/loja/marilia";
@@ -178,6 +235,19 @@ async function collectAtacadao(db:any, report:any[], onlyTitle=""){
       }
       report.push({retailer:"Atacadão",endpoint:sourcePage,title:flyer.title,validity:{from:flyer.valid_from,to:flyer.valid_to},result:"já em processamento",files:0,offers:0,job_id:existingJob.id,status:existingJob.status});
       unchanged++;
+      continue;
+    }
+
+    const reused=await resumeOrCleanupFailedJobForHash(db,hash);
+    if(reused.resumed){
+      await writeRegistry(db,known,{user_id:USER_ID,retailer:"Atacadão",city:"Marília",source_key:sourceKey,source_url:flyer.url,source_title:flyer.title,valid_from:flyer.valid_from,valid_to:flyer.valid_to,metadata_fingerprint:[flyer.id,flyer.valid_from,flyer.valid_to].join("|"),...head,file_hash:hash,last_seen_at:now,last_downloaded_at:now,status:"downloaded",last_error:null});
+      if(!reused.workerOk){
+        failed++;
+        report.push({retailer:"Atacadão",endpoint:sourcePage,title:flyer.title,validity:{from:flyer.valid_from,to:flyer.valid_to},result:"erro ao retomar processamento",files:1,offers:0,job_id:reused.jobId,error:"worker HTTP "+reused.workerStatus});
+      }else{
+        imported++;
+        report.push({retailer:"Atacadão",endpoint:sourcePage,title:flyer.title,validity:{from:flyer.valid_from,to:flyer.valid_to},result:"retomado para processamento",files:1,pages:reused.pages,offers:0,job_id:reused.jobId});
+      }
       continue;
     }
 
@@ -430,6 +500,24 @@ async function collectMaxAtacadista(db:any, report:any[], onlyTitle=""){
       continue;
     }
 
+    const reused=await resumeOrCleanupFailedJobForHash(db,combinedHash);
+    if(reused.resumed){
+      await writeRegistry(db,known,{
+        user_id:USER_ID,retailer:"Max Atacadista",city:"Marília",source_key:sourceKey,
+        source_url:pages[0].url,source_title:title,file_hash:combinedHash,last_seen_at:now,last_downloaded_at:now,
+        status:"downloaded",last_error:null,etag:firstMeta.etag,last_modified:firstMeta.last_modified,content_length:firstMeta.content_length,
+        metadata_fingerprint:[id,pages.length,firstMeta.last_modified||"",...unitNames].join("|"),
+      });
+      if(!reused.workerOk){
+        failed++;
+        report.push({retailer:"Max Atacadista",endpoint:sourcePage,title,result:"erro ao retomar processamento",files:0,offers:0,job_id:reused.jobId,error:"worker HTTP "+reused.workerStatus,units:unitNames});
+      }else{
+        imported++;
+        report.push({retailer:"Max Atacadista",endpoint:sourcePage,title,result:"retomado para processamento",files:0,pages:reused.pages,offers:0,job_id:reused.jobId,units:unitNames});
+      }
+      continue;
+    }
+
     const jobId=crypto.randomUUID();
     const sourceFiles:any[]=[];
     let uploadFailed=false;
@@ -568,6 +656,10 @@ async function collectKawakami(db:any, report:any[]){
       offerCount=count||0;
     }
     if(offerCount>0){
+      const kawakamiPaths=pages.map((p:any)=>String(p.path||"").trim()).filter(Boolean);
+      for(let i=0;i<kawakamiPaths.length;i+=100){
+        await db.storage.from("flyers").remove(kawakamiPaths.slice(i,i+100)).catch(()=>{});
+      }
       await db.from("flyer_source_registry").update({last_seen_at:now,status:"processed"}).eq("id",known.id);
       report.push({retailer:"Kawakami",endpoint:used,title,validity:val,result:"já conhecido antes do download",files:0,offers:offerCount});
       return;
@@ -580,6 +672,10 @@ async function collectKawakami(db:any, report:any[]){
   ]);
 
   if(saved?.length){
+    const kawakamiPaths=pages.map((p:any)=>String(p.path||"").trim()).filter(Boolean);
+    for(let i=0;i<kawakamiPaths.length;i+=100){
+      await db.storage.from("flyers").remove(kawakamiPaths.slice(i,i+100)).catch(()=>{});
+    }
     const flyerId=saved[0].id;
     const {count}=await db.from("flyer_items").select("id",{count:"exact",head:true}).eq("flyer_id",flyerId);
     await db.from("flyers").update({retailer:"Kawakami",title:"Kawakami · Ofertas",valid_from:val.from,valid_to:val.to,city:"Marília"}).eq("id",flyerId);
@@ -600,6 +696,14 @@ async function collectKawakami(db:any, report:any[]){
       }
     }
     report.push({retailer:"Kawakami",endpoint:used,title,validity:val,result:"já em processamento",files:0,offers:0,job_id:existing.id,status:existing.status});
+    return;
+  }
+
+  const reused=await resumeOrCleanupFailedJobForHash(db,combinedHash);
+  if(reused.resumed){
+    await writeRegistry(db,known,{user_id:USER_ID,retailer:"Kawakami",city:"Marília",source_key:sourceKey,source_url:used,source_title:title,valid_from:val.from,valid_to:val.to,file_hash:combinedHash,last_seen_at:now,last_downloaded_at:now,status:"downloaded",last_error:null,metadata_fingerprint:[val.from,val.to,pages.length,"browser"].join("|")});
+    if(!reused.workerOk){ report.push({retailer:"Kawakami",endpoint:used,title,validity:val,result:"erro ao retomar processamento",files:0,offers:0,job_id:reused.jobId,error:"worker HTTP "+reused.workerStatus}); return; }
+    report.push({retailer:"Kawakami",endpoint:used,title,validity:val,result:"captura retomada para processamento",files:0,pages:reused.pages,offers:0,job_id:reused.jobId});
     return;
   }
 
@@ -785,9 +889,23 @@ async function collectConfianca(db:any, report:any[]){
           continue;
         }
       }
-      report.push({retailer:"Confiança",endpoint:used,title,result:"já em processamento",files:0,offers:0,job_id:existing.id,status:existing.status});
-      unchanged++;
-      continue;
+      if(existing.status==="failed"){
+        const reused=await resumeOrCleanupFailedJobForHash(db,hash);
+        if(reused.resumed){
+          if(!reused.workerOk){
+            failed++;
+            report.push({retailer:"Confiança",endpoint:used,title,result:"erro ao retomar processamento",files:1,pages:reused.pages,offers:0,job_id:reused.jobId,error:"worker HTTP "+reused.workerStatus});
+          }else{
+            imported++;
+            report.push({retailer:"Confiança",endpoint:used,title,result:"retomado para processamento",files:1,pages:reused.pages,offers:0,job_id:reused.jobId});
+          }
+          continue;
+        }
+      }else{
+        report.push({retailer:"Confiança",endpoint:used,title,result:"já em processamento",files:0,offers:0,job_id:existing.id,status:existing.status});
+        unchanged++;
+        continue;
+      }
     }
 
     const pages=pdfPageCount(bytes);
@@ -1133,6 +1251,23 @@ async function collectTauste(db:any, report:any[], onlyTitle="", manifest:any=nu
       continue;
     }
 
+    const reused=await resumeOrCleanupFailedJobForHash(db,combinedHash);
+    if(reused.resumed){
+      await writeRegistry(db,known,{
+        user_id:USER_ID,retailer:"Tauste",city:"Marília",source_key:sourceKey,source_url:fullView,source_title:title,
+        file_hash:combinedHash,metadata_fingerprint:[collectionHash,publishedAt||"",downloaded.length].join("|"),
+        last_seen_at:now,last_downloaded_at:now,status:"downloaded",last_error:null,
+      });
+      if(!reused.workerOk){
+        failed++;
+        report.push({retailer:"Tauste",endpoint:sourcePage,title,result:"erro ao retomar processamento",files:0,offers:0,job_id:reused.jobId,error:"worker HTTP "+reused.workerStatus,published_at:publishedAt});
+      }else{
+        imported++;
+        report.push({retailer:"Tauste",endpoint:sourcePage,title,result:"retomado para processamento",files:0,pages:reused.pages,offers:0,job_id:reused.jobId,published_at:publishedAt});
+      }
+      continue;
+    }
+
     const jobId=crypto.randomUUID();
     const sourceFiles:any[]=[];
     let uploadError:any=null;
@@ -1234,7 +1369,7 @@ async function recoverIncompleteScheduledFlyers(db:any, report:any[]) {
   const now=new Date();
   // A stalled page should be retried quickly enough for the 09:00 readiness target.
   // Failed jobs can be retried sooner; active jobs retain the longer stall guard.
-  const cutoff=new Date(now.getTime()-8*60*1000).toISOString();
+  const cutoff=new Date(now.getTime()-4*60*1000).toISOString();
   const failedCutoff=new Date(now.getTime()-60*1000).toISOString();
   const recent=new Date(now.getTime()-7*24*60*60*1000).toISOString();
   const parts=new Intl.DateTimeFormat("en-US",{
@@ -1318,6 +1453,127 @@ async function recoverIncompleteScheduledFlyers(db:any, report:any[]) {
         error:error instanceof Error?error.message:String(error),
       });
     }
+  }
+}
+
+async function cleanupFlyersStorage(db:any, report:any[]) {
+  const now=new Date();
+  const staleCutoff=new Date(now.getTime()-3*24*60*60*1000).toISOString();
+  const flyerRetentionCutoff=new Date(now.getTime()-24*60*60*1000).toISOString();
+  const parts=new Intl.DateTimeFormat("en-US",{
+    timeZone:"America/Sao_Paulo",year:"numeric",month:"2-digit",day:"2-digit",
+  }).formatToParts(now);
+  const datePart=(type:string)=>parts.find((part)=>part.type===type)?.value??"";
+  const today=[datePart("year"),datePart("month"),datePart("day")].join("-");
+
+  const extractPaths=(rows:any[])=>{
+    const paths:string[]=[];
+    for(const row of rows??[]){
+      const main=String(row?.source_file_path??"").trim();
+      if(main) paths.push(main);
+      if(Array.isArray(row?.source_files)){
+        for(const entry of row.source_files){
+          const p=String(entry?.path??"").trim();
+          if(p) paths.push(p);
+        }
+      }
+    }
+    return paths;
+  };
+
+  const [{data:activeJobs},{data:cleanupJobs},{data:cleanupFlyers}]=await Promise.all([
+    db.from("flyer_import_jobs")
+      .select("source_file_path,source_files,status,created_at,valid_to")
+      .eq("user_id",USER_ID)
+      .or(`status.in.(queued,processing,refining),and(status.eq.failed,created_at.gte.${staleCutoff})`),
+    db.from("flyer_import_jobs")
+      .select("id,source_file_path,source_files")
+      .eq("user_id",USER_ID)
+      .or(`and(status.eq.completed,created_at.lt.${flyerRetentionCutoff}),and(status.eq.failed,created_at.lt.${staleCutoff}),valid_to.lt.${today}`)
+      .order("created_at",{ascending:false})
+      .limit(300),
+    db.from("flyers")
+      .select("id,source_file_path,source_files")
+      .eq("user_id",USER_ID)
+      .or(`valid_to.lt.${today},created_at.lt.${flyerRetentionCutoff}`)
+      .order("created_at",{ascending:false})
+      .limit(300),
+  ]);
+
+  const keepPaths=new Set(
+    extractPaths(
+      (activeJobs??[]).filter((job:any)=>
+        job.status!=="failed" || !job.valid_to || String(job.valid_to)>=today
+      ),
+    ),
+  );
+  const sweepStartedAt=Date.now();
+  const orphanPaths:string[]=[];
+  const collectOldBucketPaths=async(bucket:string, prefix:string, cutoff:string|null, maxFiles:number, bucketPaths:string[])=>{
+    if(bucketPaths.length>=maxFiles) return;
+    let offset=0;
+    while(bucketPaths.length<maxFiles){
+      const {data:entries,error}=await db.storage.from(bucket).list(prefix,{limit:1000,offset});
+      if(error||!Array.isArray(entries)||!entries.length) break;
+      for(const entry of entries){
+        const entryName=String(entry?.name??"").trim();
+        if(!entryName) continue;
+        const fullPath=prefix?`${prefix}/${entryName}`:entryName;
+        if(!entry?.id){
+          await collectOldBucketPaths(bucket,fullPath,cutoff,maxFiles,bucketPaths);
+          if(bucketPaths.length>=maxFiles) break;
+        }else{
+          const createdAt=String(entry?.created_at??entry?.updated_at??"");
+          if((!cutoff||!createdAt||createdAt<cutoff)&&(bucket!=="flyers"||!keepPaths.has(fullPath))){
+            bucketPaths.push(fullPath);
+            if(bucketPaths.length>=maxFiles) break;
+          }
+        }
+      }
+      if(entries.length<1000) break;
+      offset+=entries.length;
+    }
+  };
+  await collectOldBucketPaths("flyers","",flyerRetentionCutoff,2000,orphanPaths);
+
+  const candidatePaths=Array.from(new Set([
+    ...extractPaths(cleanupJobs??[]),
+    ...extractPaths(cleanupFlyers??[]),
+    ...orphanPaths,
+  ])).filter((path)=>!keepPaths.has(path));
+
+  let removed=0;
+  for(let i=0;i<candidatePaths.length;i+=100){
+    const chunk=candidatePaths.slice(i,i+100);
+    const {error}=await db.storage.from("flyers").remove(chunk);
+    if(!error) removed+=chunk.length;
+  }
+
+  // product-images bucket is disabled under SVG/external mode; purge any remaining legacy files safely.
+  while(Date.now()-sweepStartedAt<25000){
+    const legacyPaths:string[]=[];
+    await collectOldBucketPaths("product-images","",null,2000,legacyPaths);
+    if(!legacyPaths.length) break;
+    const chunks:string[][]=[];
+    for(let i=0;i<legacyPaths.length;i+=100){
+      chunks.push(legacyPaths.slice(i,i+100));
+    }
+    let roundRemoved=0;
+    for(let i=0;i<chunks.length;i+=4){
+      const results=await Promise.all(
+        chunks.slice(i,i+4).map(async(chunk)=>{
+          const {error}=await db.storage.from("product-images").remove(chunk);
+          return error?0:chunk.length;
+        }),
+      );
+      roundRemoved+=results.reduce((sum,n)=>sum+n,0);
+    }
+    removed+=roundRemoved;
+    if(roundRemoved===0 || legacyPaths.length<2000) break;
+  }
+
+  if(removed>0){
+    report.push({retailer:"Sistema",result:"limpeza automática de storage",files_removed:removed});
   }
 }
 
@@ -1512,6 +1768,11 @@ Deno.serve(async(req)=>{
    }catch(error){
      report.push({retailer:"Sistema",result:"erro ao recuperar jobs",error:error instanceof Error?error.message:String(error)});
    }
+ }
+ try{
+   await cleanupFlyersStorage(db,report);
+ }catch(error){
+   report.push({retailer:"Sistema",result:"aviso na limpeza de storage",error:error instanceof Error?error.message:String(error)});
  }
  return new Response(JSON.stringify({
    city:"Marília",
