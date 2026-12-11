@@ -21,6 +21,24 @@ function normalizeCitySearch(value: string) {
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { ChevronDown, ChevronUp, DollarSign, Laptop, Loader2, LogOut, MapPin, Moon, Package, Plus, RefreshCw, Search, Store, Sun, Trash2, Upload } from "lucide-react";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+
+function matchRetailerKey(value: string) {
+  return normalizeCitySearch(value)
+    .replace(/[^a-z0-9]+/g, " ")
+    .replace(/\bsupermercados?\b/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
 
 export default function ProfilePage() {
   const { user, signOut } = useAuth();
@@ -46,6 +64,8 @@ export default function ProfilePage() {
   const [expandedImportJobId, setExpandedImportJobId] = useState<string | null>(null);
   const [loadingImportJobId, setLoadingImportJobId] = useState<string | null>(null);
   const [importJobOffers, setImportJobOffers] = useState<Record<string, any[]>>({});
+  const [pendingDeleteRetailer, setPendingDeleteRetailer] = useState<string | null>(null);
+  const [deletingRetailer, setDeletingRetailer] = useState(false);
 
   const { data: cityPreference } = useQuery<any>({
     queryKey: ["profile-city-preference-v1", user?.id],
@@ -200,11 +220,39 @@ export default function ProfilePage() {
     },
     enabled: !!user && !!selectedCityId,
   });
+  const { data: excludedRetailers = [] } = useQuery<any[]>({
+    queryKey: ["profile-excluded-retailers-v1", user?.id, selectedCityId],
+    queryFn: async () => {
+      const { data, error } = await db
+        .from("user_city_excluded_retailers")
+        .select("retailer,retailer_key,created_at")
+        .eq("user_id", user!.id)
+        .eq("city_id", selectedCityId);
+      if (error) throw error;
+      return data ?? [];
+    },
+    enabled: !!user && !!selectedCityId,
+  });
+
+  const excludedRetailerKeys = new Set(
+    excludedRetailers
+      .map((entry: any) => matchRetailerKey(String(entry.retailer_key || entry.retailer || "")))
+      .filter(Boolean),
+  );
+
+  const visibleRetailerMap = retailerMap.filter(
+    (entry: any) => !excludedRetailerKeys.has(matchRetailerKey(String(entry.retailer || ""))),
+  );
+
+  const visibleManualRetailers = manualRetailers.filter(
+    (entry: any) => !excludedRetailerKeys.has(matchRetailerKey(String(entry.retailer || ""))),
+  );
+
   const retailerCollectionList = Array.from(
     new Map(
       [
-        ...retailerMap.map((entry: any) => String(entry.retailer || "").trim()),
-        ...manualRetailers.map((entry: any) => String(entry.retailer || "").trim()),
+        ...visibleRetailerMap.map((entry: any) => String(entry.retailer || "").trim()),
+        ...visibleManualRetailers.map((entry: any) => String(entry.retailer || "").trim()),
       ]
         .filter(Boolean)
         .map((retailer) => [normalizeCitySearch(retailer), retailer]),
@@ -372,6 +420,16 @@ export default function ProfilePage() {
 
     setSavingManualRetailer(true);
     try {
+      const retailerKey = matchRetailerKey(retailer);
+      if (retailerKey) {
+        await db
+          .from("user_city_excluded_retailers")
+          .delete()
+          .eq("user_id", user.id)
+          .eq("city_id", selectedCityId)
+          .eq("retailer_key", retailerKey);
+      }
+
       const { error } = await db.from("user_city_retailers").insert({
         user_id: user.id,
         city_id: selectedCityId,
@@ -380,9 +438,14 @@ export default function ProfilePage() {
       if (error && error.code !== "23505") throw error;
 
       setManualRetailerName("");
-      await queryClient.invalidateQueries({
-        queryKey: ["profile-manual-retailers-v1", user.id, selectedCityId],
-      });
+      await Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: ["profile-manual-retailers-v1", user.id, selectedCityId],
+        }),
+        queryClient.invalidateQueries({
+          queryKey: ["profile-excluded-retailers-v1", user.id, selectedCityId],
+        }),
+      ]);
       toast({
         title: error?.code === "23505" ? "Rede já cadastrada" : "Supermercado adicionado",
         description: error?.code === "23505"
@@ -400,27 +463,69 @@ export default function ProfilePage() {
     }
   };
 
-  const removeManualRetailer = async (retailer: string) => {
-    if (!user || !selectedCityId) return;
+  const confirmDeleteRetailer = async () => {
+    const retailer = String(pendingDeleteRetailer || "").trim();
+    if (!user || !selectedCityId || !retailer) return;
+    setDeletingRetailer(true);
     try {
-      const { error } = await db
-        .from("user_city_retailers")
-        .delete()
-        .eq("user_id", user.id)
-        .eq("city_id", selectedCityId)
-        .eq("retailer", retailer);
+      const { data, error } = await db.rpc("delete_user_retailer_and_data", {
+        p_retailer: retailer,
+        p_city_id: selectedCityId,
+      });
       if (error) throw error;
 
-      await queryClient.invalidateQueries({
-        queryKey: ["profile-manual-retailers-v1", user.id, selectedCityId],
+      if (matchRetailerKey(retailerToCollect) === matchRetailerKey(retailer)) {
+        setRetailerToCollect("");
+      }
+      setPendingDeleteRetailer(null);
+
+      await Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: ["profile-retailer-city-map-v1", selectedCityId],
+        }),
+        queryClient.invalidateQueries({
+          queryKey: ["profile-manual-retailers-v1", user.id, selectedCityId],
+        }),
+        queryClient.invalidateQueries({
+          queryKey: ["profile-retailer-sources-v1", user.id, selectedCityId],
+        }),
+        queryClient.invalidateQueries({
+          queryKey: ["profile-excluded-retailers-v1", user.id, selectedCityId],
+        }),
+        queryClient.invalidateQueries({
+          queryKey: ["profile-recent-flyer-import-jobs-v1", user.id],
+        }),
+        queryClient.invalidateQueries({
+          predicate: (query) => {
+            const k = String(query.queryKey?.[0] || "");
+            return /offer|flyer|radar/i.test(k);
+          },
+        }),
+      ]);
+
+      const deleted = data?.deleted ?? {};
+      const flyersCount = Number(deleted.flyers ?? 0);
+      const itemsCount = Number(deleted.flyer_items ?? 0);
+      const jobsCount = Number(deleted.flyer_import_jobs ?? 0);
+      const summaryParts: string[] = [];
+      if (flyersCount > 0) summaryParts.push(`${flyersCount} tabloide(s)`);
+      if (itemsCount > 0) summaryParts.push(`${itemsCount} oferta(s)`);
+      if (jobsCount > 0) summaryParts.push(`${jobsCount} histórico(s) de importação`);
+
+      toast({
+        title: `${displayRetailerName(retailer)} excluído`,
+        description: summaryParts.length
+          ? `Rede removida junto com ${summaryParts.join(", ")}.`
+          : "Rede removida desta cidade e das próximas coletas.",
       });
-      toast({ title: "Rede removida", description: retailer + " saiu da lista manual." });
     } catch (err: any) {
       toast({
-        title: "Não consegui remover a rede",
+        title: "Não consegui excluir a rede",
         description: err?.message || "Tente novamente.",
         variant: "destructive",
       });
+    } finally {
+      setDeletingRetailer(false);
     }
   };
 
@@ -652,7 +757,7 @@ export default function ProfilePage() {
 
               <p className="mt-3 text-xs font-semibold">Redes encontradas no Tiendeo em {selectedCity.name} - {selectedCity.state}</p>
               <div className="mt-2 space-y-1">
-                {retailerMap.length === 0 ? (
+                {visibleRetailerMap.length === 0 ? (
                   searchingRetailers ? (
                     <div className="flex items-center gap-2 text-xs text-muted-foreground">
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -665,13 +770,24 @@ export default function ProfilePage() {
                   ) : (
                     <p className="text-xs text-muted-foreground">Preparando busca de supermercados...</p>
                   )
-                ) : retailerMap
+                ) : visibleRetailerMap
                     .map((entry: any) => (
                       <div key={entry.retailer} className="flex items-center justify-between gap-2 text-xs">
-                        <span>{displayRetailerName(entry.retailer)}</span>
-                        <span className={entry.status === "available" ? "font-semibold text-emerald-600" : entry.status === "discovered" ? "font-semibold text-primary" : "text-muted-foreground"}>
-                          {entry.status === "available" ? "fonte conectada" : entry.status === "discovered" ? "encontrada" : "em validação"}
-                        </span>
+                        <span className="min-w-0 truncate">{displayRetailerName(entry.retailer)}</span>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <span className={entry.status === "available" ? "font-semibold text-emerald-600" : entry.status === "discovered" ? "font-semibold text-primary" : "text-muted-foreground"}>
+                            {entry.status === "available" ? "fonte conectada" : entry.status === "discovered" ? "encontrada" : "em validação"}
+                          </span>
+                          <button
+                            type="button"
+                            className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-destructive"
+                            onClick={() => setPendingDeleteRetailer(entry.retailer)}
+                            aria-label={`Excluir ${entry.retailer} e tabloides`}
+                            title="Excluir rede e tabloides importados"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
                       </div>
                     ))}
               </div>
@@ -713,9 +829,9 @@ export default function ProfilePage() {
                 </Button>
               </div>
 
-              {manualRetailers.length > 0 && (
+              {visibleManualRetailers.length > 0 && (
                 <div className="mt-3 space-y-1">
-                  {manualRetailers.map((entry: any) => {
+                  {visibleManualRetailers.map((entry: any) => {
                     const status = manualRetailerStatusLabel(entry.retailer);
                     return (
                       <div key={entry.retailer} className="flex items-center justify-between gap-2 text-xs">
@@ -727,8 +843,9 @@ export default function ProfilePage() {
                           <button
                             type="button"
                             className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-destructive"
-                            onClick={() => void removeManualRetailer(entry.retailer)}
-                            aria-label={`Remover ${entry.retailer}`}
+                            onClick={() => setPendingDeleteRetailer(entry.retailer)}
+                            aria-label={`Excluir ${entry.retailer} e tabloides`}
+                            title="Excluir rede e tabloides importados"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>
@@ -757,7 +874,18 @@ export default function ProfilePage() {
                   <div key={retailer} className="rounded border px-2.5 py-2 text-xs">
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-medium">{displayRetailerName(retailer)}</span>
-                      <span className={status.className}>{status.label}</span>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <span className={status.className}>{status.label}</span>
+                        <button
+                          type="button"
+                          className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-destructive"
+                          onClick={() => setPendingDeleteRetailer(retailer)}
+                          aria-label={`Excluir ${retailer} e tabloides`}
+                          title="Excluir rede e tabloides importados"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     </div>
                     {source?.source_type && (
                       <p className="mt-1 text-[11px] text-muted-foreground">
@@ -804,13 +932,9 @@ export default function ProfilePage() {
           <datalist id="retailer-suggestions">
             {Array.from(new Set([
               ...retailerCollectionList,
-              "Atacadão",
-              "Max Atacadista",
-              "Kawakami",
-              "Confiança",
-              "Tauste",
-              "Swift",
-              "Amigão",
+              ...["Atacadão", "Max Atacadista", "Kawakami", "Confiança", "Tauste", "Swift", "Amigão"].filter(
+                (r) => !excludedRetailerKeys.has(matchRetailerKey(r)),
+              ),
             ])).map((retailer) => (
               <option key={retailer} value={retailer} />
             ))}
@@ -1027,6 +1151,44 @@ export default function ProfilePage() {
 
       </CardContent></Card>
       <Button variant="destructive" className="w-full" onClick={signOut}><LogOut className="h-4 w-4" />Sair da conta</Button>
+
+      <AlertDialog
+        open={Boolean(pendingDeleteRetailer)}
+        onOpenChange={(open) => {
+          if (!open && !deletingRetailer) setPendingDeleteRetailer(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              Excluir {pendingDeleteRetailer ? displayRetailerName(pendingDeleteRetailer) : "rede"}?
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              Isso removerá {pendingDeleteRetailer ? displayRetailerName(pendingDeleteRetailer) : "esta rede"} da lista de supermercados de {selectedCity?.name ?? "sua cidade"}, impedirá novas coletas automáticas e apagará permanentemente todos os tabloides e ofertas importados desse mercado. Seus cupons fiscais não serão afetados.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={deletingRetailer}>Cancelar</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={(event) => {
+                event.preventDefault();
+                void confirmDeleteRetailer();
+              }}
+              disabled={deletingRetailer}
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+            >
+              {deletingRetailer ? (
+                <>
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                  Excluindo…
+                </>
+              ) : (
+                "Excluir rede e tabloides"
+              )}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }
