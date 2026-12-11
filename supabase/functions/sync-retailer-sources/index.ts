@@ -132,6 +132,13 @@ function compactKey(value: unknown) {
   return normalize(value);
 }
 
+function excludedMatchKey(value: unknown) {
+  return normalize(value)
+    .replace(/\bsupermercados?\b/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function htmlDecode(value: string) {
   return value
     .replace(/&amp;/gi, "&")
@@ -834,7 +841,7 @@ Deno.serve(async (req: Request) => {
   if (requestedRetailer) {
     retailerMap.set(compactKey(requestedRetailer), requestedRetailer);
   } else {
-    const [{ data: manual }, { data: discovered }] = await Promise.all([
+    const [{ data: manual }, { data: discovered }, { data: excluded }] = await Promise.all([
       admin
         .from("user_city_retailers")
         .select("retailer")
@@ -845,11 +852,22 @@ Deno.serve(async (req: Request) => {
         .select("retailer")
         .eq("city_id", cityId)
         .eq("discovery_source", "tiendeo"),
+      admin
+        .from("user_city_excluded_retailers")
+        .select("retailer_key")
+        .eq("user_id", user.id)
+        .eq("city_id", cityId),
     ]);
+
+    const excludedKeys = new Set(
+      (excluded ?? []).map((row: any) => excludedMatchKey(row?.retailer_key)).filter(Boolean),
+    );
 
     for (const row of [...(manual ?? []), ...(discovered ?? [])]) {
       const retailer = String(row?.retailer || "").trim();
-      if (retailer) retailerMap.set(compactKey(retailer), retailer);
+      if (!retailer) continue;
+      if (excludedKeys.has(excludedMatchKey(retailer))) continue;
+      retailerMap.set(compactKey(retailer), retailer);
     }
   }
 
