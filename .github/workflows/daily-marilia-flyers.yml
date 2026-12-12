@@ -1,9 +1,9 @@
-name: Daily Marilia Flyer Collection (07:07 BRT)
+name: Daily Marilia Flyer Collection (07:07 & 11:07 BRT)
 
 on:
   schedule:
-    # 10:07 UTC = 07:07 America/Sao_Paulo (off top-of-hour to avoid GitHub cron delays)
-    - cron: "7 10 * * *"
+    # 10:07 UTC = 07:07 BRT | 14:07 UTC = 11:07 BRT (America/Sao_Paulo)
+    - cron: "7 10,14 * * *"
   workflow_dispatch:
 
 jobs:
